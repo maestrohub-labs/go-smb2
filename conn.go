@@ -96,8 +96,7 @@ func (n *Negotiator) negotiate(ctx context.Context, t transport, a *account) (*c
 		account:             a,
 		rdone:               make(chan struct{}, 1),
 		wdone:               make(chan struct{}, 1),
-		write:               make(chan []byte, 1),
-		werr:                make(chan error, 1),
+		write:               make(chan *outgoing, 1),
 	}
 
 	go conn.runSender()
@@ -299,6 +298,21 @@ func (r *outstandingRequests) shutdown(err error) {
 	}
 }
 
+// outgoing is one frame handed to runSender, with the result of its own write.
+type outgoing struct {
+	pkt []byte
+	err chan error // 1 slot: the sender never waits for a request that gave up
+}
+
+// abandonBuffers leaves the encode buffers to a write that is still under
+// way, so the next request encodes into buffers of its own. Holds conn.m.
+func (conn *conn) abandonBuffers() {
+	conn.encodeBuf = nil
+	if s := conn.session.Load(); s != nil {
+		s.encryptBuf = nil
+	}
+}
+
 type conn struct {
 	t transport
 
@@ -319,8 +333,7 @@ type conn struct {
 
 	rdone         chan struct{}
 	wdone         chan struct{}
-	write         chan []byte
-	werr          chan error
+	write         chan *outgoing
 	recvPool      sync.Pool // reusable receive buffers
 	encodeBuf     []byte    // retained request encoding buffer; reused under conn.m
 	compoundSizes []int     // retained sizes buffer for compound requests; reused under conn.m
@@ -382,16 +395,18 @@ func (conn *conn) sendWith(ctx context.Context, req smb2.Packet, tc *treeConn) (
 		return nil, err
 	}
 
+	out := &outgoing{pkt: rr.pkt, err: make(chan error, 1)}
 	select {
-	case conn.write <- rr.pkt:
+	case conn.write <- out:
 		select {
-		case err = <-conn.werr:
+		case err = <-out.err:
 			if err != nil {
 				conn.outstandingRequests.pop(rr.msgId)
 
 				return nil, &TransportError{err}
 			}
 		case <-ctx.Done():
+			conn.abandonBuffers()
 			conn.outstandingRequests.pop(rr.msgId)
 
 			return nil, ctx.Err()
@@ -572,10 +587,11 @@ func (conn *conn) sendCompound(ctx context.Context, entries []compoundEntry) ([]
 		}
 	}
 
+	out := &outgoing{pkt: wirePkt, err: make(chan error, 1)}
 	select {
-	case conn.write <- wirePkt:
+	case conn.write <- out:
 		select {
-		case err := <-conn.werr:
+		case err := <-out.err:
 			if err != nil {
 				for _, rr := range rrs {
 					conn.outstandingRequests.pop(rr.msgId)
@@ -583,6 +599,7 @@ func (conn *conn) sendCompound(ctx context.Context, entries []compoundEntry) ([]
 				return nil, &TransportError{err}
 			}
 		case <-ctx.Done():
+			conn.abandonBuffers()
 			for _, rr := range rrs {
 				conn.outstandingRequests.pop(rr.msgId)
 			}
@@ -688,10 +705,10 @@ func (conn *conn) runSender() {
 		select {
 		case <-conn.wdone:
 			return
-		case pkt := <-conn.write:
-			_, err := conn.t.Write(pkt)
+		case out := <-conn.write:
+			_, err := conn.t.Write(out.pkt)
 
-			conn.werr <- err
+			out.err <- err
 		}
 	}
 }
